@@ -130,7 +130,8 @@ pub(crate) fn hnvsk(
     vec![
         seg_header("HNVSK", 998, 3),
         deg(vec![de_text("PIN"), de_text(pin_version(security_function))]),
-        deg1(de_text(security_function)),
+        // Dummy encryption: always 998, independent of the signing function.
+        deg1(de_text("998")),
         // Security role: 1 = ISS (issuer)
         deg1(de_text("1")),
         // Security identification: party=1 (MS, message sender), cid=empty, identifier=system_id
@@ -708,7 +709,15 @@ mod tests {
     fn hnvsk_security_identification_is_message_sender() {
         let bytes = serialize_segment(&hnvsk("12345678", "user", "0", "999")).unwrap();
         let wire = String::from_utf8_lossy(&bytes);
-        assert!(wire.starts_with("HNVSK:998:3+PIN:1+999+1+1::0+"), "{wire}");
+        assert!(wire.starts_with("HNVSK:998:3+PIN:1+998+1+1::0+"), "{wire}");
+    }
+
+    // PIN/TAN encryption is a dummy: DE 2 is always 998, whatever the signing function.
+    #[test]
+    fn hnvsk_two_step_also_uses_998() {
+        let bytes = serialize_segment(&hnvsk("12345678", "user", "0", "902")).unwrap();
+        let wire = String::from_utf8_lossy(&bytes);
+        assert!(wire.starts_with("HNVSK:998:3+PIN:2+998+1+1::0+"), "{wire}");
     }
 
     #[test]
