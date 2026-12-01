@@ -124,11 +124,11 @@ impl Segment {
             }
             Segment::Balance { account } => {
                 let version = params.supported_version("HISALS", 7).max(5);
-                hksal(0, version, account.iban(), account.bic(), None)
+                hksal(0, version, account.iban(), account.bic(), params.upd_account(account.iban()), None)
             }
             Segment::Transactions { account, start_date, end_date, touchdown } => {
                 let version = params.supported_version("HIKAZS", 7).max(5);
-                hkkaz(0, version, account.iban(), account.bic(), *start_date, *end_date, touchdown.as_ref().map(|t| t.as_str()))
+                hkkaz(0, version, account.iban(), account.bic(), params.upd_account(account.iban()), *start_date, *end_date, touchdown.as_ref().map(|t| t.as_str()))
             }
             Segment::Holdings { account, currency, touchdown } => {
                 let version = params.supported_version("HIWPDS", 7).max(1);
@@ -402,6 +402,13 @@ impl BankParams {
     }
 
     /// Highest supported version for a segment type in BPD.
+    /// The HIUPD account whose IBAN matches (spaces/case ignored), if any.
+    pub fn upd_account(&self, iban: &str) -> Option<&SepaAccount> {
+        let norm = |s: &str| s.replace(' ', "").to_ascii_uppercase();
+        let iban = norm(iban);
+        self.accounts_from_upd.iter().find(|a| norm(a.iban.as_str()) == iban)
+    }
+
     pub fn supported_version(&self, param_segment_type: &str, max_version: u16) -> u16 {
         let v = find_highest_segment_version(&self.bpd_segments, param_segment_type, max_version);
         let result = if v == 0 { max_version } else { v };
@@ -1148,6 +1155,65 @@ mod parse_response_tests {
     fn hnvsd_without_binary_is_error() {
         let r = parse_response(b"HNHBK:1:3+0+300+0+1'HNVSD:999:1+text'HNHBS:3:1+1'", 1);
         assert!(matches!(r, Err(FinTSError::InvalidResponse(_))));
+    }
+}
+
+#[cfg(test)]
+mod upd_ktv_tests {
+    use super::*;
+
+    fn params_with_upd() -> BankParams {
+        let mut p = BankParams::new();
+        p.bpd_segments = parser::parse_message(b"HISALS:14:5:4+999+1'HIKAZS:13:5:4+999+1+540:J:N'").unwrap();
+        let resp = Response {
+            segments: parser::parse_message(
+                b"HIUPD:58:6:4+1234567:00:280:20041144+DE02200411440001234567+kunde+1+EUR+Max Muster++Girokonto'",
+            )
+            .unwrap(),
+            global_codes: Vec::new(),
+            segment_codes: Vec::new(),
+        };
+        p.ingest_response(&resp, &mut SystemId::new(""));
+        p
+    }
+
+    fn wire(degs: &[DEG]) -> String {
+        String::from_utf8(crate::serializer::serialize_segment(degs).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn hiupd_keeps_ktv_verbatim() {
+        let p = params_with_upd();
+        let a = &p.accounts_from_upd[0];
+        assert_eq!(a.account_number, "1234567");
+        assert_eq!(a.sub_account, "00");
+        assert_eq!(a.country_code, "280");
+        assert_eq!(a.blz.as_str(), "20041144");
+    }
+
+    #[test]
+    fn balance_v5_uses_matching_upd_account() {
+        let p = params_with_upd();
+        let acc = Account::new("DE02200411440001234567", "COBADEHD001").unwrap();
+        let mut degs = Segment::Balance { account: acc }.to_degs(&p);
+        degs[0] = crate::segments::builder::seg_header("HKSAL", 3, 5);
+        assert_eq!(wire(&degs), "HKSAL:3:5+1234567:00:280:20041144+N'");
+    }
+
+    #[test]
+    fn balance_v5_without_upd_match_falls_back_to_iban() {
+        let p = params_with_upd();
+        let acc = Account::new("DE89370400440532013000", "COBADEFFXXX").unwrap();
+        let mut degs = Segment::Balance { account: acc }.to_degs(&p);
+        degs[0] = crate::segments::builder::seg_header("HKSAL", 3, 5);
+        assert_eq!(wire(&degs), "HKSAL:3:5+0532013000::280:37040044+N'");
+    }
+
+    #[test]
+    fn sepa_account_without_country_code_deserializes() {
+        let json = r#"{"iban":"DE1","bic":"X","account_number":"1","sub_account":"","blz":"2","owner":null,"product_name":null,"currency":null}"#;
+        let a: SepaAccount = serde_json::from_str(json).unwrap();
+        assert_eq!(a.country_code, "");
     }
 }
 

@@ -78,6 +78,28 @@ fn extract_de_iban_parts(iban: &str) -> (String, String) {
     }
 }
 
+/// National account (KTV) for v5 segments. The bank's own account from HIUPD is sent
+/// verbatim (comdirect rejects the IBAN-derived form with 9380); the IBAN derivation is
+/// only a fallback when no UPD entry matches.
+fn ktv_v5(iban: &str, upd: Option<&SepaAccount>) -> DEG {
+    match upd {
+        Some(a) => {
+            let country = if a.country_code.is_empty() { "280" } else { a.country_code.as_str() };
+            deg(vec![
+                de_text(&a.account_number),
+                de_text(&a.sub_account),
+                de_text(country),
+                de_text(a.blz.as_str()),
+            ])
+        }
+        None => {
+            tracing::debug!("[FinTS] no HIUPD account matches {iban}; deriving v5 KTV from the IBAN");
+            let (account_number, blz) = extract_de_iban_parts(iban);
+            deg(vec![de_text(&account_number), de_empty(), de_text("280"), de_text(&blz)])
+        }
+    }
+}
+
 // ---- Segment Header ----
 
 /// Create a segment header DEG: `TYPE:NUMBER:VERSION`
@@ -466,6 +488,7 @@ pub(crate) fn hksal(
     version: u16,
     iban: &str,
     bic: &str,
+    upd: Option<&SepaAccount>,
     touchdown: Option<&str>,
 ) -> Vec<DEG> {
     let mut degs = if version >= 6 {
@@ -477,15 +500,9 @@ pub(crate) fn hksal(
         ]
     } else {
         // Version 5: national account format (KTO) — account_number + BLZ, not IBAN + BIC
-        let (account_number, blz) = extract_de_iban_parts(iban);
         vec![
             seg_header("HKSAL", segment_number, version),
-            deg(vec![
-                de_text(&account_number),
-                de_empty(),
-                de_text("280"),
-                de_text(&blz),
-            ]),
+            ktv_v5(iban, upd),
             deg1(de_text("N")),
         ]
     };
@@ -503,11 +520,13 @@ pub(crate) fn hksal(
 
 // ---- HKKAZ (Kontoumsätze anfordern) - Statement Request (MT940), version 5-7 ----
 
+#[allow(clippy::too_many_arguments)] // mirrors the HKKAZ field list
 pub(crate) fn hkkaz(
     segment_number: u16,
     version: u16,
     iban: &str,
     bic: &str,
+    upd: Option<&SepaAccount>,
     start_date: NaiveDate,
     end_date: NaiveDate,
     touchdown: Option<&str>,
@@ -522,15 +541,9 @@ pub(crate) fn hkkaz(
         ]
     } else {
         // Version 5: national account format (KTO) — account_number + BLZ, not IBAN + BIC
-        let (account_number, blz) = extract_de_iban_parts(iban);
         vec![
             seg_header("HKKAZ", segment_number, version),
-            deg(vec![
-                de_text(&account_number),
-                de_empty(),
-                de_text("280"),
-                de_text(&blz),
-            ]),
+            ktv_v5(iban, upd),
             deg1(de_text("N")),
             deg1(de_date(start_date)),
             deg1(de_date(end_date)),
@@ -655,7 +668,7 @@ mod tests {
 
     #[test]
     fn hksal_v7_wire_format() {
-        let degs = hksal(3, 7, "DE04120300001084174299", "BYLADEM1001", None);
+        let degs = hksal(3, 7, "DE04120300001084174299", "BYLADEM1001", None, None);
         let bytes = serialize_segment(&degs).unwrap();
         let wire = String::from_utf8(bytes).unwrap();
         assert_eq!(wire, "HKSAL:3:7+DE04120300001084174299:BYLADEM1001+N'");
@@ -670,6 +683,7 @@ mod tests {
             7,
             "DE04120300001084174299",
             "BYLADEM1001",
+            None,
             start,
             end,
             None,
@@ -679,6 +693,56 @@ mod tests {
         assert_eq!(
             wire,
             "HKKAZ:3:7+DE04120300001084174299:BYLADEM1001+N+20250329+20260329'"
+        );
+    }
+
+    // HIUPD v6 KTV (python-fints `fints/segments/accounts.py` HIUPD6.account_information =
+    // KTV3: account_number, subaccount_number, bank_identifier = country_identifier:bank_code).
+    // Fake values; the bank's own account number has no leading zeros and carries a sub-account.
+    fn upd_account() -> SepaAccount {
+        let seg = crate::parser::parse_message(
+            b"HIUPD:58:6:4+1234567:00:280:20041144+DE02200411440001234567+kunde+1+EUR+Max Muster++Girokonto'",
+        )
+        .unwrap();
+        crate::segments::response::parse_hiupd(&seg[0]).unwrap()
+    }
+
+    #[test]
+    fn hksal_v5_uses_upd_ktv_verbatim() {
+        let acc = upd_account();
+        let degs = hksal(3, 5, "DE02200411440001234567", "COBADEHD001", Some(&acc), None);
+        assert_eq!(wire(&degs), "HKSAL:3:5+1234567:00:280:20041144+N'");
+    }
+
+    #[test]
+    fn hkkaz_v5_uses_upd_ktv_verbatim() {
+        let acc = upd_account();
+        let start = chrono::NaiveDate::from_ymd_opt(2025, 3, 29).unwrap();
+        let end = chrono::NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+        let degs = hkkaz(3, 5, "DE02200411440001234567", "COBADEHD001", Some(&acc), start, end, None);
+        assert_eq!(wire(&degs), "HKKAZ:3:5+1234567:00:280:20041144+N+20250329+20260329'");
+    }
+
+    #[test]
+    fn hksal_hkkaz_v5_fall_back_to_iban_without_upd() {
+        let start = chrono::NaiveDate::from_ymd_opt(2025, 3, 29).unwrap();
+        let end = chrono::NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+        assert_eq!(
+            wire(&hksal(3, 5, "DE02200411440001234567", "COBADEHD001", None, None)),
+            "HKSAL:3:5+0001234567::280:20041144+N'"
+        );
+        assert_eq!(
+            wire(&hkkaz(3, 5, "DE02200411440001234567", "COBADEHD001", None, start, end, None)),
+            "HKKAZ:3:5+0001234567::280:20041144+N+20250329+20260329'"
+        );
+    }
+
+    #[test]
+    fn hksal_v7_ignores_upd() {
+        let acc = upd_account();
+        assert_eq!(
+            wire(&hksal(3, 7, "DE02200411440001234567", "COBADEHD001", Some(&acc), None)),
+            "HKSAL:3:7+DE02200411440001234567:COBADEHD001+N'"
         );
     }
 

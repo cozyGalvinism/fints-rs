@@ -581,6 +581,9 @@ pub struct SepaAccount {
     pub bic: Bic,
     pub account_number: String,
     pub sub_account: String,
+    /// KTV country code as the bank sent it (e.g. "280"); empty for params persisted before it existed.
+    #[serde(default)]
+    pub country_code: String,
     pub blz: Blz,
     pub owner: Option<String>,
     pub product_name: Option<String>,

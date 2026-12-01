@@ -155,13 +155,14 @@ pub(crate) fn parse_hispa(seg: &RawSegment) -> Vec<SepaAccount> {
         }
 
         // The structure can be: J:IBAN:BIC:AccNo:Sub:280:BLZ or IBAN:BIC:AccNo:Sub:280:BLZ
-        let (iban, bic, acc_no, sub_acc, blz) = if d.get_str(0) == "J" || d.get_str(0) == "N" {
+        let (iban, bic, acc_no, sub_acc, country, blz) = if d.get_str(0) == "J" || d.get_str(0) == "N" {
             // Has is_sepa prefix
             (
                 d.get_str(1),
                 d.get_str(2),
                 d.get_str(3),
                 d.get_str(4),
+                d.get_str(5),
                 d.get_str(6),
             )
         } else {
@@ -170,6 +171,7 @@ pub(crate) fn parse_hispa(seg: &RawSegment) -> Vec<SepaAccount> {
                 d.get_str(1),
                 d.get_str(2),
                 d.get_str(3),
+                d.get_str(4),
                 d.get_str(5),
             )
         };
@@ -183,6 +185,7 @@ pub(crate) fn parse_hispa(seg: &RawSegment) -> Vec<SepaAccount> {
             bic: Bic::new(bic),
             account_number: acc_no,
             sub_account: sub_acc,
+            country_code: country,
             blz: Blz::new(blz),
             owner: None,
             product_name: None,
@@ -204,6 +207,7 @@ pub(crate) fn parse_hiupd(seg: &RawSegment) -> Option<SepaAccount> {
     let acct_deg = seg.deg(1);
     let account_number = acct_deg.get_str(0);
     let sub_account = acct_deg.get_str(1);
+    let country_code = acct_deg.get_str(2);
     let blz = acct_deg.get_str(3);
 
     // IBAN and BIC might be at the end of the segment or in specific positions.
@@ -229,6 +233,7 @@ pub(crate) fn parse_hiupd(seg: &RawSegment) -> Option<SepaAccount> {
         bic: Bic::new(bic),
         account_number,
         sub_account,
+        country_code,
         blz: Blz::new(blz),
         owner,
         product_name,
