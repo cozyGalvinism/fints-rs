@@ -344,7 +344,7 @@ impl BankParams {
             let stype = seg.segment_type();
             match stype {
                 "HIBPA" => self.bpd_version = parse_hibpa_version(seg),
-                "HITANS" => self.tan_methods.extend(parse_hitans(seg)),
+                "HITANS" => self.ingest_hitans(seg),
                 "HIPINS" => {
                     let m = parse_hipins(seg);
                     if !m.is_empty() {
@@ -379,17 +379,26 @@ impl BankParams {
         }
     }
 
+    /// Keep only the methods of the highest HITANS version seen; HKTAN is sent in that version.
+    pub(crate) fn ingest_hitans(&mut self, seg: &RawSegment) {
+        let version = seg.segment_version();
+        let current = self.tan_methods.iter().map(|m| m.hktan_version).max().unwrap_or(0);
+        if version < current { return; }
+        if version > current { self.tan_methods.clear(); }
+        for m in parse_hitans(seg) {
+            self.tan_methods.retain(|o| o.security_function != m.security_function);
+            self.tan_methods.push(m);
+        }
+    }
+
     /// Does the given operation require TAN (per HIPINS)? Default: true (safe).
     pub fn needs_tan(&self, segment_type: &SegmentType) -> bool {
         self.operation_tan_required.get(segment_type).copied().unwrap_or(true)
     }
 
-    /// HKTAN version for the selected TAN method.
+    /// HKTAN version: the highest HITANS version the bank sent (7 if none known).
     pub fn hktan_version(&self) -> u16 {
-        self.tan_methods.iter()
-            .find(|m| m.security_function == self.selected_security_function)
-            .map(|m| m.hktan_version)
-            .unwrap_or(7)
+        self.tan_methods.iter().map(|m| m.hktan_version).max().unwrap_or(7)
     }
 
     /// Highest supported version for a segment type in BPD.
@@ -1174,5 +1183,81 @@ mod bank_params_serde_tests {
         assert!(!q.needs_tan(&SegmentType::new("HKSAL")));
         assert!(q.needs_tan(&SegmentType::new("HKCCS")));
         assert!(q.needs_tan(&SegmentType::new("HKXXX")));
+    }
+}
+
+#[cfg(test)]
+mod hktan_version_tests {
+    use super::*;
+
+    const COMDIRECT_HITANS6: &str = "HITANS:38:6:4+1+1+1+N:N:0:901:2:TechnicalId901:::mobileTAN-Verfahren:6:1:Freigabe durch mobileTAN:1:N:4:N:0:0:N:N:00:0:N::902:2:MS1.0.0:::photoTAN-Verfahren:7:1:Freigabe durch photoTAN:1:N:4:N:0:0:N:N:00:0:N:'";
+    const HITANS7: &str = "HITANS:39:7:4+1+1+1+N:N:0:923:2:DecoupledPush:Decoupled::pushTAN 2.0:99:1:Freigabe:99:N:2:N:0:0:N:N:00:0:N:1:180:5:2:J:J'";
+
+    fn seg(s: &str) -> RawSegment {
+        parser::parse_message(s.as_bytes()).unwrap().remove(0)
+    }
+
+    fn comdirect() -> BankParams {
+        let mut p = BankParams::new();
+        p.ingest_hitans(&seg(COMDIRECT_HITANS6));
+        p.ingest_hitans(&seg(COMDIRECT_HITANS6)); // sync + init both deliver it
+        p.allowed_security_functions = vec![SecurityFunction::new("902"), SecurityFunction::new("901")];
+        p
+    }
+
+    fn wire(segments: &[Segment], p: &BankParams) -> Vec<String> {
+        segments.iter()
+            .map(|s| String::from_utf8(crate::serializer::serialize_segment(&s.to_degs(p)).unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn hktan_version_is_highest_hitans_version() {
+        let mut p = comdirect();
+        assert_eq!(p.tan_methods.len(), 2, "duplicate HITANS must not duplicate methods");
+        // No method selected yet (999): still the bank's only HITANS version, never a blind 7.
+        assert_eq!(p.hktan_version(), 6);
+        p.select_security_function();
+        assert_ne!(p.selected_security_function, SecurityFunction::pin_only());
+        assert_eq!(p.hktan_version(), 6);
+
+        // A bank offering v6 and v7 gets v7; lower versions are dropped whatever the order.
+        let mut q = BankParams::new();
+        q.ingest_hitans(&seg(HITANS7));
+        q.ingest_hitans(&seg(COMDIRECT_HITANS6));
+        assert_eq!(q.hktan_version(), 7);
+        assert!(q.tan_methods.iter().all(|m| m.hktan_version == 7));
+        let mut r = BankParams::new();
+        r.ingest_hitans(&seg(COMDIRECT_HITANS6));
+        r.ingest_hitans(&seg(HITANS7));
+        assert_eq!(r.tan_methods.len(), 1);
+        assert_eq!(r.hktan_version(), 7);
+    }
+
+    #[test]
+    fn comdirect_hktan_segments_are_v6() {
+        let mut p = comdirect();
+        p.select_security_function();
+        let w = wire(&[
+            Segment::TanProcess4 { reference_seg: SegmentRef::new("HKIDN"), tan_medium: None },
+            Segment::TanProcess2 { task_reference: TaskReference::new("TASKREF123"), tan_medium: None },
+        ], &p);
+        assert_eq!(w, ["HKTAN:0:6+4+HKIDN'", "HKTAN:0:6+2++++TASKREF123+N'"]);
+    }
+
+    #[test]
+    fn submit_tan_message_has_hktan2_v6_and_tan_in_hnsha() {
+        let mut p = comdirect();
+        p.selected_security_function = SecurityFunction::new("902");
+        let msg = message::build_message_from_typed_with_tan(
+            &DialogId::new("DIALOG1"), 2, &Blz::new("20041144"), &UserId::new("user"),
+            &SystemId::new("SYS1"), &Pin::new("12345"), "654321", &p.selected_security_function,
+            &[Segment::TanProcess2 { task_reference: TaskReference::new("TASKREF123"), tan_medium: None }],
+            &p,
+        ).unwrap();
+        let raw = String::from_utf8_lossy(&msg);
+        assert!(raw.contains("HKTAN:3:6+2++++TASKREF123+N'"), "{raw}");
+        assert!(raw.contains("+12345:654321'"), "TAN must travel in HNSHA: {raw}");
+        assert!(raw.contains("HNSHK:2:4+PIN:2+902+"), "{raw}");
     }
 }

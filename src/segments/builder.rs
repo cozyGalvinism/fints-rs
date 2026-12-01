@@ -632,6 +632,27 @@ mod tests {
         assert_eq!(wire, "DE04120300001084174299:BYLADEM1001");
     }
 
+    // HKTAN v6 and v7 share one layout (python-fints `fints/segments/auth.py` HKTAN6/HKTAN7;
+    // FinTS 3.0 PIN/TAN spec "Zwei-Schritt-TAN-Einreichung"): tan_process, segment_type,
+    // account (KTI), task_hash_value, task_reference, further_tan_follows, cancel_task,
+    // sms_charge_account, challenge_class, parameter_challenge_class, tan_medium_name.
+    // Process 4 carries segment_type only; process 2 carries task_reference + further_tan_follows=N.
+    fn wire(degs: &[DEG]) -> String {
+        String::from_utf8(serialize_segment(degs).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn hktan_v6_process4_wire_format() {
+        assert_eq!(wire(&hktan_process4(5, 6, "HKIDN", None)), "HKTAN:5:6+4+HKIDN'");
+        assert_eq!(wire(&hktan_process4(5, 6, "HKIDN", Some("Handy"))), "HKTAN:5:6+4+HKIDN+++++++++Handy'");
+    }
+
+    #[test]
+    fn hktan_v6_process2_wire_format() {
+        assert_eq!(wire(&hktan_process2(3, 6, "TASKREF123", None)), "HKTAN:3:6+2++++TASKREF123+N'");
+        assert_eq!(wire(&hktan_process2(3, 6, "TASKREF123", Some("Handy"))), "HKTAN:3:6+2++++TASKREF123+N+++++Handy'");
+    }
+
     #[test]
     fn hksal_v7_wire_format() {
         let degs = hksal(3, 7, "DE04120300001084174299", "BYLADEM1001", None);
