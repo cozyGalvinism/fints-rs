@@ -410,6 +410,21 @@ impl BankParams {
         result
     }
 
+    /// Choose the security function explicitly (e.g. "902" photoTAN). It must be in the
+    /// bank's 3920 list from a previous sync/init; it is also kept as the preference so
+    /// the automatic re-selection after init does not override it.
+    pub fn select_security_function_explicit(&mut self, function: &SecurityFunction) -> Result<()> {
+        if !self.allowed_security_functions.contains(function) {
+            return Err(FinTSError::Dialog(format!(
+                "security function {} not allowed by bank (3920: {:?})",
+                function, self.allowed_security_functions.iter().map(|f| f.as_str()).collect::<Vec<_>>()
+            )));
+        }
+        self.selected_security_function = function.clone();
+        self.preferred_security_function = Some(function.clone());
+        Ok(())
+    }
+
     /// Select the best security function from 3920 allowed list.
     pub fn select_security_function(&mut self) {
         let allowed = &self.allowed_security_functions;
@@ -1232,6 +1247,18 @@ mod hktan_version_tests {
         r.ingest_hitans(&seg(HITANS7));
         assert_eq!(r.tan_methods.len(), 1);
         assert_eq!(r.hktan_version(), 7);
+    }
+
+    #[test]
+    fn explicit_security_function_must_be_in_3920() {
+        let mut p = comdirect();
+        assert!(p.select_security_function_explicit(&SecurityFunction::new("912")).is_err());
+        assert_eq!(p.selected_security_function, SecurityFunction::pin_only());
+        p.select_security_function_explicit(&SecurityFunction::new("902")).unwrap();
+        // Survives the automatic re-selection after init's 3920.
+        p.select_security_function();
+        assert_eq!(p.selected_security_function.as_str(), "902");
+        assert!(BankParams::new().select_security_function_explicit(&SecurityFunction::new("902")).is_err());
     }
 
     #[test]
