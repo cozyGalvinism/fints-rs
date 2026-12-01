@@ -28,6 +28,8 @@
 //!       │     ├── Success(Response)                               response 0020
 //!       │     ├── NeedTan(Dialog<TanPending>, TanChallenge)       response 0030/3955
 //!       │     └── Touchdown(Response, String)                     response 3040
+//!       ├── balance()/transactions()/holdings() → …::NeedTan(TanChallenge)
+//!       │     └── into_tan_pending() → Dialog<TanPending>       [answer it; data in Response]
 //!       └── end()            → ()                               [HKEND]
 //!
 //!   Dialog<TanPending>
@@ -246,6 +248,21 @@ impl Response {
     pub fn touchdown(&self) -> Option<TouchdownPoint> {
         find_touchdown(&self.segment_codes)
             .or_else(|| find_touchdown(&self.global_codes))
+    }
+
+    /// HIKAZ MT940 data (booked/pending) and the 3040 touchdown, if any.
+    pub fn transaction_page(&self) -> TransactionPage {
+        let mt940 = extract_mt940_data(&self.segments);
+        TransactionPage {
+            booked: Mt940Data(mt940.booked),
+            pending: Mt940Data(mt940.pending),
+            touchdown: self.touchdown(),
+        }
+    }
+
+    /// Parsed HISAL balance, if present.
+    pub fn balance(&self) -> Option<AccountBalance> {
+        self.find_segment("HISAL").and_then(parse_hisal)
     }
 
     /// Extract HITAN challenge from response.
@@ -884,14 +901,7 @@ impl Dialog<Open> {
         // Check errors
         response.check_errors()?;
 
-        // Parse HISAL
-        if let Some(hisal) = response.find_segment("HISAL") {
-            if let Some(balance) = parse_hisal(hisal) {
-                return Ok(BalanceResult::Success(balance));
-            }
-        }
-
-        Ok(BalanceResult::Empty)
+        Ok(response.balance().map_or(BalanceResult::Empty, BalanceResult::Success))
     }
 
     /// Request account transactions (HKKAZ) — single page.
@@ -947,15 +957,7 @@ impl Dialog<Open> {
         // Check errors
         response.check_errors()?;
 
-        // Extract MT940 data
-        let mt940 = extract_mt940_data(&response.segments);
-        let td = response.touchdown();
-
-        Ok(TransactionResult::Success(TransactionPage {
-            booked: Mt940Data(mt940.booked),
-            pending: Mt940Data(mt940.pending),
-            touchdown: td,
-        }))
+        Ok(TransactionResult::Success(response.transaction_page()))
     }
 
     /// Request securities holdings (HKWPD).
@@ -1022,6 +1024,14 @@ impl Dialog<Open> {
             holdings,
             touchdown: td,
         }))
+    }
+
+    /// The bank answered the last business request (`balance`, `transactions`,
+    /// `holdings`) with `NeedTan`: the dialog now waits for that TAN. Answer it with
+    /// `submit_tan` (process 2) or `poll` (decoupled); the returned `Response` carries
+    /// the business data (`Response::transaction_page`, `Response::balance`).
+    pub fn into_tan_pending(self) -> Dialog<TanPending> {
+        self.transition()
     }
 
     /// End the dialog.
@@ -1352,5 +1362,134 @@ mod hktan_version_tests {
         assert!(raw.contains("HKTAN:3:6+2++++TASKREF123+N'"), "{raw}");
         assert!(raw.contains("+12345:654321'"), "TAN must travel in HNSHA: {raw}");
         assert!(raw.contains("HNSHK:2:4+PIN:2+902+"), "{raw}");
+    }
+}
+
+#[cfg(test)]
+mod business_tan_tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Serves `replies` in order, one per HTTP request; records each decoded request.
+    async fn bank(replies: Vec<Vec<u8>>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let body = loop {
+                    let mut chunk = [0u8; 8192];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        let len: usize = text.lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                            .unwrap_or(0);
+                        if buf.len() >= i + 4 + len { break buf[i + 4..i + 4 + len].to_vec(); }
+                    }
+                };
+                log.lock().unwrap().push(String::from_utf8_lossy(&B64.decode(&body).unwrap()).to_string());
+                let out = B64.encode(&reply);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(out.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+        (url, seen)
+    }
+
+    fn reply(inner: &[u8]) -> Vec<u8> {
+        let mut v = b"HNHBK:1:3+000000000000+300+DIALOG1+1'".to_vec();
+        v.extend_from_slice(inner);
+        v.extend_from_slice(b"HNHBS:9:1+1'");
+        v
+    }
+
+    fn hikaz(mt940: &str) -> Vec<u8> {
+        format!("HIKAZ:5:5:3+@{}@{}'", mt940.len(), mt940).into_bytes()
+    }
+
+    async fn open_dialog(url: &str) -> Dialog<Open> {
+        let mut p = BankParams::new();
+        p.bpd_segments = parser::parse_message(b"HIKAZS:13:5:4+999+1+540:J:N'").unwrap();
+        p.ingest_hitans(&parser::parse_message(
+            b"HITANS:38:6:4+1+1+1+N:N:0:902:2:MS1.0.0:::photoTAN-Verfahren:7:1:Freigabe durch photoTAN:1:N:4:N:0:0:N:N:00:0:N:'",
+        ).unwrap()[0]);
+        p.selected_security_function = SecurityFunction::new("902");
+        let mut d = Dialog::new(url, &Blz::new("20041144"), &UserId::new("user"), &Pin::new("12345"), &ProductId::new("PROD"))
+            .unwrap()
+            .with_system_id(&SystemId::new("SYS1"))
+            .with_params(&p);
+        d.dialog_id = DialogId::new("DIALOG1");
+        d.message_number = 2;
+        d.transition()
+    }
+
+    fn account() -> Account {
+        Account::new("DE02200411440001234567", "COBADEHD001").unwrap()
+    }
+
+    const TAN_DEMAND: &[u8] = b"HIRMG:2:2+0010::Nachricht entgegengenommen'HIRMS:3:2:4+0030::Auftrag empfangen - Sicherheitsfreigabe erforderlich'HITAN:4:6:4+4++TASKREF1+Bitte photoTAN eingeben'";
+
+    #[tokio::test]
+    async fn hkkaz_tan_demand_is_answered_and_yields_hikaz() {
+        let mut ok = b"HIRMG:2:2+0010::ok'HIRMS:3:2:3+0020::Auftrag ausgefuehrt'".to_vec();
+        ok.extend(hikaz(":20:OLD\r\n"));
+        let (url, seen) = bank(vec![reply(TAN_DEMAND), reply(&ok)]).await;
+        let from = NaiveDate::from_ymd_opt(2025, 6, 1).unwrap();
+        let to = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+        let mut d = open_dialog(&url).await;
+        let ch = match d.transactions(&account(), from, to, None).await.unwrap() {
+            TransactionResult::NeedTan(ch) => ch,
+            TransactionResult::Success(_) => panic!("expected a TAN demand"),
+        };
+        assert_eq!(ch.task_reference.as_str(), "TASKREF1");
+
+        let (_d, resp) = d.into_tan_pending().submit_tan(&ch.task_reference, "1234567").await.unwrap();
+        let page = resp.transaction_page();
+        assert_eq!(page.booked.as_bytes(), b":20:OLD\r\n");
+        assert!(page.touchdown.is_none());
+
+        let sent = seen.lock().unwrap();
+        assert!(sent[0].contains("HKKAZ:3:5+") && sent[0].contains("HKTAN:4:6+4+HKKAZ'"), "{}", sent[0]);
+        assert!(sent[1].contains("HKTAN:3:6+2++++TASKREF1+N'"), "{}", sent[1]);
+        assert!(sent[1].contains("+12345:1234567'"), "TAN must travel in HNSHA: {}", sent[1]);
+        assert!(!sent[1].contains("HKKAZ"), "{}", sent[1]);
+    }
+
+    #[tokio::test]
+    async fn touchdown_after_tan_pages_without_second_tan() {
+        let mut first = b"HIRMG:2:2+3060::Teilweise Warnungen'HIRMS:3:2:3+3040::Weitere Daten folgen:TD42'".to_vec();
+        first.extend(hikaz(":20:PAGE1\r\n"));
+        let mut second = b"HIRMG:2:2+0010::ok'HIRMS:3:2:3+0020::Auftrag ausgefuehrt'".to_vec();
+        second.extend(hikaz(":20:PAGE2\r\n"));
+        let (url, seen) = bank(vec![reply(TAN_DEMAND), reply(&first), reply(&second)]).await;
+        let day = NaiveDate::from_ymd_opt(2025, 6, 1).unwrap();
+
+        let mut d = open_dialog(&url).await;
+        let TransactionResult::NeedTan(ch) = d.transactions(&account(), day, day, None).await.unwrap() else {
+            panic!("expected a TAN demand")
+        };
+        let (mut d, resp) = d.into_tan_pending().submit_tan(&ch.task_reference, "1234567").await.unwrap();
+        let page = resp.transaction_page();
+        assert_eq!(page.booked.as_bytes(), b":20:PAGE1\r\n");
+        let td = page.touchdown.expect("touchdown");
+        assert_eq!(td.as_str(), "TD42");
+
+        let TransactionResult::Success(page2) = d.transactions(&account(), day, day, Some(&td)).await.unwrap() else {
+            panic!("touchdown page must not demand a second TAN")
+        };
+        assert_eq!(page2.booked.as_bytes(), b":20:PAGE2\r\n");
+        let sent = seen.lock().unwrap();
+        assert!(sent[2].contains("+TD42'") && !sent[2].contains("HKTAN"), "{}", sent[2]);
     }
 }
