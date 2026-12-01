@@ -43,68 +43,55 @@ fn looks_like_bic(s: &str) -> bool {
 /// HITANS contains TwoStepParameters (one per supported TAN method) in its DEGs.
 pub(crate) fn parse_hitans(seg: &RawSegment) -> Vec<TanMethod> {
     let version = seg.segment_version();
-    let mut methods = Vec::new();
+    // DEG 4 = ParameterTwostepTAN: header fields, then the TwoStepParameters of every
+    // method back to back in the same DEG. Field counts per version from python-fints
+    // `formals.py` TwoStepParameters1..7 / ParameterTwostepTAN1..7 (FinTS 3.0 PIN/TAN).
+    let (header_len, method_len) = match version {
+        1 => (4, 11),
+        2 => (3, 15),
+        3 => (3, 18),
+        4 | 5 => (3, 22),
+        6 => (3, 21),
+        _ => (3, 26),
+    };
+    // (name, max TAN length, description_required) indices within one method.
+    let (name_i, max_len_i, medium_i) = match version {
+        1 | 2 => (3, 4, None),
+        3 => (3, 4, Some(16)),
+        4 | 5 => (5, 6, Some(20)),
+        _ => (5, 6, Some(18)),
+    };
+    let elems = &seg.deg(4).0;
+    let get = |m: &[crate::parser::DataElement], i: usize| m.get(i).map(|e| e.as_text()).unwrap_or_default();
 
-    // HITANS structure varies by version but the TAN parameters start at DEG 4+
-    // DEG 1 = header, DEG 2 = max one-step jobs, DEG 3 = security class,
-    // DEG 4+ = two-step parameters (one DEG per method)
-    for i in 4..seg.deg_count() {
-        let d = seg.deg(i);
-        if d.len() < 3 {
-            continue;
-        }
-
-        let security_function = d.get_str(0);
+    elems.get(header_len..).unwrap_or_default().chunks(method_len).filter_map(|m| {
+        let security_function = get(m, 0);
         if security_function.is_empty() {
-            continue;
+            return None;
         }
-
-        let tan_process = d.get_str(1);
-        // Name is at different positions depending on version
-        let name = if version >= 6 {
-            d.get_str(3) // Index 3 for v6/v7
-        } else {
-            d.get_str(2) // Index 2 for older versions
-        };
-
-        let needs_tan_medium = if version >= 6 && d.len() > 13 {
-            let val = d.get_str(13);
-            val == "2" || val == "1" // 2 = required, 1 = allowed
-        } else {
-            false
-        };
-
-        // Decoupled parameters (v7 only, high indices)
-        let (is_decoupled, max_polls, wait_first, wait_next) = if version >= 7 && d.len() > 24 {
-            let decoupled = d.get_str(21) == "J";
-            let max_p = d.get_str(22).parse::<i32>().unwrap_or(-1);
-            let wf = d.get_str(23).parse::<i32>().unwrap_or(0);
-            let wn = d.get_str(24).parse::<i32>().unwrap_or(0);
-            (decoupled, max_p, wf, wn)
+        let name = get(m, name_i);
+        // v7 only: zka_id "Decoupled"/"DecoupledPush", poll params at 21..23.
+        let (is_decoupled, max_polls, wait_first, wait_next) = if version >= 7 {
+            let polls = get(m, 21);
+            (get(m, 3).starts_with("Decoupled") || !polls.is_empty(),
+             polls.parse().unwrap_or(-1), get(m, 22).parse().unwrap_or(0), get(m, 23).parse().unwrap_or(0))
         } else {
             (false, -1, 0, 0)
         };
-
-        let display_name = if name.is_empty() {
-            format!("TAN-{}", &security_function)
-        } else {
-            name
-        };
-
-        methods.push(TanMethod {
+        Some(TanMethod {
+            tan_process: TanProcess::from_str_val(&get(m, 1)),
+            name: if name.is_empty() { format!("TAN-{}", security_function) } else { name },
+            // description_required: 2 = TAN medium name required
+            needs_tan_medium: medium_i.is_some_and(|i| get(m, i) == "2"),
+            max_tan_length: get(m, max_len_i).parse().unwrap_or(0),
             security_function: SecurityFunction::new(security_function),
-            tan_process: TanProcess::from_str_val(&tan_process),
-            name: display_name,
-            needs_tan_medium,
             decoupled_max_polls: max_polls,
             wait_before_first_poll: wait_first,
             wait_before_next_poll: wait_next,
             is_decoupled,
             hktan_version: version,
-        });
-    }
-
-    methods
+        })
+    }).collect()
 }
 
 /// Parse HITAN (TAN challenge response) — extracts challenge and task reference.
@@ -689,6 +676,44 @@ mod tests {
     fn parse_segment(s: &str) -> RawSegment {
         let segments = parser::parse_message(s.as_bytes()).unwrap();
         segments.into_iter().next().unwrap()
+    }
+
+    // ── HITANS / HITAN ─────────────────────────────────────────────────
+
+    /// comdirect (BLZ 20041144) live BPD: HITANS v6 with two methods in one DEG.
+    const COMDIRECT_HITANS6: &str = "HITANS:38:6:4+1+1+1+N:N:0:901:2:TechnicalId901:::mobileTAN-Verfahren:6:1:Freigabe durch mobileTAN:1:N:4:N:0:0:N:N:00:0:N::902:2:MS1.0.0:::photoTAN-Verfahren:7:1:Freigabe durch photoTAN:1:N:4:N:0:0:N:N:00:0:N:'";
+
+    #[test]
+    fn test_parse_hitans_v6_comdirect() {
+        let m = parse_hitans(&parse_segment(COMDIRECT_HITANS6));
+        assert_eq!(m.len(), 2);
+        let expect = [("901", "mobileTAN-Verfahren", 6), ("902", "photoTAN-Verfahren", 7)];
+        for (m, (sf, name, max_len)) in m.iter().zip(expect) {
+            assert_eq!(m.security_function.as_str(), sf);
+            assert_eq!(m.name, name);
+            assert_eq!(m.tan_process, TanProcess::TwoStep);
+            assert!(!m.is_decoupled);
+            assert!(!m.needs_tan_medium);
+            assert_eq!(m.max_tan_length, max_len);
+            assert_eq!(m.hktan_version, 6);
+        }
+    }
+
+    #[test]
+    fn test_parse_hitans_v7_decoupled() {
+        // 26 fields per method (TwoStepParameters7); second method carries decoupled poll params.
+        let seg = parse_segment("HITANS:5:7:4+1+1+1+N:N:0:942:2:MTAN2:mobileTAN::mobile TAN:6:1:SMS:3:J:2:N:0:0:N:N:00:2:N:1::::::923:2:DecoupledPush:Decoupled::pushTAN 2.0:99:1:Freigabe:99:N:2:N:0:0:N:N:00:2:N:1:180:5:2:J:J'");
+        let m = parse_hitans(&seg);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].security_function.as_str(), "942");
+        assert_eq!(m[0].name, "mobile TAN");
+        assert!(!m[0].is_decoupled);
+        assert!(m[0].needs_tan_medium);
+        assert_eq!(m[1].security_function.as_str(), "923");
+        assert_eq!(m[1].name, "pushTAN 2.0");
+        assert!(m[1].is_decoupled);
+        assert_eq!((m[1].decoupled_max_polls, m[1].wait_before_first_poll, m[1].wait_before_next_poll), (180, 5, 2));
+        assert_eq!(m[1].hktan_version, 7);
     }
 
     // ── HISAL date / currency are not defaulted ────────────────────────

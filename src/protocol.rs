@@ -1147,6 +1147,7 @@ mod bank_params_serde_tests {
             wait_before_next_poll: 3,
             is_decoupled: true,
             hktan_version: 7,
+            max_tan_length: 0,
         });
         p.selected_security_function = SecurityFunction::new("923");
         p.selected_tan_medium = Some(TanMediumName::new("iPhone"));

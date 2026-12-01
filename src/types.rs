@@ -553,6 +553,9 @@ pub struct TanMethod {
     pub is_decoupled: bool,
     /// HKTAN version
     pub hktan_version: u16,
+    /// Maximum TAN input length (0 = unknown, e.g. params persisted before this field existed)
+    #[serde(default)]
+    pub max_tan_length: u16,
 }
 
 /// SEPA account info as returned by HISPA / HIUPD.
