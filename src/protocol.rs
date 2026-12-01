@@ -908,7 +908,8 @@ impl Dialog<Open> {
     ///
     /// Takes a validated `Account`. For pagination, pass the `touchdown` value
     /// from a previous `TransactionPage` — pass `None` for the first request.
-    /// HKTAN:4 is only bundled on the first request (not on touchdown pages).
+    /// HKTAN:4 is bundled on every page (first and touchdown) when HIPINS requires a TAN for HKKAZ,
+    /// as python-fints does; comdirect rejects a touchdown page without it (9370).
     pub async fn transactions(
         &mut self,
         account: &Account,
@@ -929,7 +930,7 @@ impl Dialog<Open> {
             },
         ];
 
-        if is_first && needs_tan {
+        if needs_tan {
             info!("[FinTS] transactions: HKKAZ + HKTAN:4 (HIPINS: TAN required)");
             segments.push(Segment::TanProcess4 {
                 reference_seg: SegmentRef::new("HKKAZ"),
@@ -984,7 +985,7 @@ impl Dialog<Open> {
             },
         ];
 
-        if is_first && needs_tan {
+        if needs_tan {
             info!("[FinTS] holdings: HKWPD + HKTAN:4 (HIPINS: TAN required)");
             segments.push(Segment::TanProcess4 {
                 reference_seg: SegmentRef::new("HKWPD"),
@@ -1490,6 +1491,6 @@ mod business_tan_tests {
         };
         assert_eq!(page2.booked.as_bytes(), b":20:PAGE2\r\n");
         let sent = seen.lock().unwrap();
-        assert!(sent[2].contains("+TD42'") && !sent[2].contains("HKTAN"), "{}", sent[2]);
+        assert!(sent[2].contains("+TD42'") && sent[2].contains("HKTAN:4:6+4+HKKAZ'"), "{}", sent[2]);
     }
 }
