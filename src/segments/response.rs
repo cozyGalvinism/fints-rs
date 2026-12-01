@@ -102,22 +102,9 @@ pub(crate) fn parse_hitan(seg: &RawSegment) -> (String, String, Option<Vec<u8>>)
     // v6/v7: DEG1=header, DEG2=tan_process, DEG3=order_hash, DEG4=task_ref, DEG5=challenge, DEG6=challenge_hhduc, DEG7=validity
     // v3-5: slightly different layout
     let (task_ref, challenge, challenge_hhduc) = if version >= 6 {
-        let task_ref = read_str(seg, 2, 0); // DEG 2 = task reference (or order_reference)
-                                            // In some bank implementations, the structure varies.
-                                            // We search for the task reference and challenge text in a pragmatic way.
-        let task_reference = if task_ref.is_empty() {
-            read_str(seg, 3, 0)
-        } else {
-            task_ref
-        };
-        let challenge = read_str(seg, 4, 0);
-        let challenge_text = if challenge.is_empty() {
-            read_str(seg, 3, 0)
-        } else {
-            challenge
-        };
-        let hhduc = read_binary(seg, 5, 0);
-        (task_reference, challenge_text, hhduc)
+        // python-fints HITAN6/HITAN7: 1 tan_process, 2 task_hash_value, 3 task_reference,
+        // 4 challenge, 5 challenge_hhduc (bin), 6 valid_until, 7 tan_medium_name
+        (read_str(seg, 3, 0), read_str(seg, 4, 0), read_binary(seg, 5, 0))
     } else {
         let task_ref = read_str(seg, 2, 0);
         let challenge = read_str(seg, 3, 0);
@@ -682,6 +669,39 @@ mod tests {
 
     /// comdirect (BLZ 20041144) live BPD: HITANS v6 with two methods in one DEG.
     const COMDIRECT_HITANS6: &str = "HITANS:38:6:4+1+1+1+N:N:0:901:2:TechnicalId901:::mobileTAN-Verfahren:6:1:Freigabe durch mobileTAN:1:N:4:N:0:0:N:N:00:0:N::902:2:MS1.0.0:::photoTAN-Verfahren:7:1:Freigabe durch photoTAN:1:N:4:N:0:0:N:N:00:0:N:'";
+
+    #[test]
+    fn test_parse_hitan_v6_phototan() {
+        // HITAN6: tan_process, task_hash_value, task_reference, challenge, challenge_hhduc, ...
+        let mut img = vec![0u8, 9];
+        img.extend_from_slice(b"image/png");
+        img.extend_from_slice(&[0, 4, 0x89, b'P', b'N', b'G']);
+        let mut raw = format!("HITAN:5:6:5+4++TASKREF123+Bitte photoTAN eingeben+@{}@", img.len()).into_bytes();
+        raw.extend_from_slice(&img);
+        raw.extend_from_slice(b"'");
+        let seg = parser::parse_message(&raw).unwrap().remove(0);
+        let (task_ref, challenge, hhduc) = parse_hitan(&seg);
+        assert_eq!(task_ref, "TASKREF123");
+        assert_eq!(challenge, "Bitte photoTAN eingeben");
+        assert_eq!(hhduc.as_deref(), Some(img.as_slice()));
+        let (mime, data) = decode_phototan(&img).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(data, [0x89, b'P', b'N', b'G']);
+    }
+
+    #[test]
+    fn test_parse_hitan_v6_without_challenge_keeps_fields_apart() {
+        let seg = parse_segment("HITAN:5:6:5+4++TASKREF123'");
+        let (task_ref, challenge, hhduc) = parse_hitan(&seg);
+        assert_eq!((task_ref.as_str(), challenge.as_str(), hhduc), ("TASKREF123", "", None));
+    }
+
+    #[test]
+    fn test_decode_phototan_rejects_truncated() {
+        assert_eq!(decode_phototan(&[]), None);
+        assert_eq!(decode_phototan(&[0, 9, b'i']), None);
+        assert_eq!(decode_phototan(&[0, 1, b'x', 0, 5, 1, 2]), None);
+    }
 
     #[test]
     fn test_parse_hitans_v6_comdirect() {

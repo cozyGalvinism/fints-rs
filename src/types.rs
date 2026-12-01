@@ -75,6 +75,22 @@ newtype_string!(/// TAN challenge text to display to the user.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HhdUcData(pub Vec<u8>);
 
+/// Decode a photoTAN challenge (`HITAN` challenge_hhduc) into (mime type, image bytes).
+///
+/// Layout (as decoded by python-fints for comdirect): 2-byte big-endian mime length,
+/// mime type, 2-byte big-endian image length, image bytes. `None` if truncated.
+pub fn decode_phototan(data: &[u8]) -> Option<(String, Vec<u8>)> {
+    fn take<'a>(d: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let len = u16::from_be_bytes([*d.first()?, *d.get(1)?]) as usize;
+        let (head, rest) = d.get(2..)?.split_at_checked(len)?;
+        *d = rest;
+        Some(head)
+    }
+    let mut d = data;
+    let mime = String::from_utf8_lossy(take(&mut d)?).into_owned();
+    Some((mime, take(&mut d)?.to_vec()))
+}
+
 /// MT940/SWIFT binary data (WINDOWS-1252 encoded).
 #[derive(Debug, Clone)]
 pub struct Mt940Data(pub Vec<u8>);

@@ -80,7 +80,7 @@ pub use types::{
     Blz, UserId, Pin, SystemId, ProductId, DialogId, SecurityFunction,
     TaskReference, SegmentType, TanMediumName, TouchdownPoint, SegmentRef,
     Currency, Iban, Bic, TanProcess, ResponseCodeKind, ResponseCode,
-    BankName, FinTSUrl, ChallengeText, HhdUcData, Mt940Data,
+    BankName, FinTSUrl, ChallengeText, HhdUcData, Mt940Data, decode_phototan,
 };
 pub use error::{FinTSError, Result};
 pub use banks::{BankConfig, all_banks, bank_by_blz};
